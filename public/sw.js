@@ -1,5 +1,14 @@
-const CACHE_NAME = "picklequeue-v1";
-const CORE_ASSETS = ["/", "/index.html", "/manifest.webmanifest", "/icon.svg"];
+const CACHE_NAME = "sideout-picklequeue-v2";
+const APP_SCOPE = new URL(self.registration.scope);
+const SCOPE_PATH = APP_SCOPE.pathname.endsWith("/")
+  ? APP_SCOPE.pathname
+  : `${APP_SCOPE.pathname}/`;
+const CORE_ASSETS = [
+  SCOPE_PATH,
+  `${SCOPE_PATH}index.html`,
+  `${SCOPE_PATH}manifest.webmanifest`,
+  `${SCOPE_PATH}icon.svg`
+];
 
 self.addEventListener("install", (event) => {
   event.waitUntil(
@@ -35,7 +44,7 @@ self.addEventListener("fetch", (event) => {
         })
         .catch(() => {
           if (request.mode === "navigate") {
-            return caches.match("/");
+            return caches.match(SCOPE_PATH);
           }
           return cached;
         });
