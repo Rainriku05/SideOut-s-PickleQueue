@@ -1,0 +1,19 @@
+{
+  "name": "SideOut's PickleQueue",
+  "short_name": "SideOut",
+  "description": "Pickle ball games, chismissan, fair games less waiting.",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "background_color": "#f7fbf7",
+  "theme_color": "#116149",
+  "orientation": "portrait",
+  "icons": [
+    {
+      "src": "/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

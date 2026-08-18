@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-labelledby="title">
+  <title>SideOut's PickleQueue app icon</title>
+  <rect width="512" height="512" rx="96" fill="#116149"/>
+  <circle cx="256" cy="256" r="148" fill="#f7fbf7"/>
+  <circle cx="209" cy="208" r="22" fill="#116149"/>
+  <circle cx="303" cy="208" r="22" fill="#116149"/>
+  <circle cx="209" cy="304" r="22" fill="#116149"/>
+  <circle cx="303" cy="304" r="22" fill="#116149"/>
+  <path d="M256 126v260M126 256h260" stroke="#f4b942" stroke-width="28" stroke-linecap="round"/>
+  <path d="M171 401c34 21 136 21 170 0" stroke="#ef6b4a" stroke-width="26" stroke-linecap="round"/>
+</svg>
