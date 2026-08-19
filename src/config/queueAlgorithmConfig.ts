@@ -5,6 +5,9 @@ export interface QueueAlgorithmConfig {
   minimumRestMinutes: number;
   consecutiveGamePenalty: number;
   gamesPlayedBalanceWeight: number;
+  firstGameBonus: number;
+  starvationGamesSatOutThreshold: number;
+  longWaitPriorityMinutes: number;
   fifoDominanceMinutes: number;
   previousPartnerPenalty: number;
   repeatedPartnerPenalty: number;
@@ -20,6 +23,9 @@ export const defaultQueueConfig: QueueAlgorithmConfig = {
   minimumRestMinutes: 8,
   consecutiveGamePenalty: 65,
   gamesPlayedBalanceWeight: 5,
+  firstGameBonus: 160,
+  starvationGamesSatOutThreshold: 2,
+  longWaitPriorityMinutes: 25,
   fifoDominanceMinutes: 5,
   previousPartnerPenalty: 100,
   repeatedPartnerPenalty: 50,

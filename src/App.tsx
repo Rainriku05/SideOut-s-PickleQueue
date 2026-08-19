@@ -12,7 +12,8 @@ import {
   Trophy,
   Upload,
   UserMinus,
-  UserPlus
+  UserPlus,
+  Users
 } from "lucide-react";
 import type { ChangeEvent, FormEvent } from "react";
 import { useEffect, useMemo, useState } from "react";
@@ -25,6 +26,7 @@ import { Avatar } from "./components/Avatar";
 import { BottomNav, type NavView } from "./components/BottomNav";
 import { Modal } from "./components/Modal";
 import { usePersistentAppData } from "./hooks/usePersistentAppData";
+import { calculateCombinationPenalty } from "./matchmaking/calculateCombinationPenalty";
 import { generateTeamCombinations } from "./matchmaking/generateTeamCombinations";
 import {
   buildEffectiveSkillMap,
@@ -40,10 +42,20 @@ import type {
   Session,
   SessionPlayer,
   Settings,
+  Tournament,
+  TournamentBracket,
+  TournamentMatch,
+  TournamentTeam,
+  TournamentTeamStanding,
   Winner
 } from "./models";
+import { calculatePlayerPriority } from "./queue/calculatePlayerPriority";
 import { allocateAvailableCourts } from "./queue/allocateAvailableCourts";
-import { selectNextPlayers } from "./queue/selectNextPlayers";
+import {
+  selectNextPlayerGroups,
+  selectNextPlayers,
+  type SelectedPlayer
+} from "./queue/selectNextPlayers";
 import {
   buildLeaderboard,
   calculatePlayerStats
@@ -51,6 +63,37 @@ import {
 import { sortLeaderboard } from "./ranking/sortLeaderboard";
 import { createEmptyAppData, validateImportedData } from "./services/storage/db";
 import { restoreUndo, withUndo } from "./services/undo";
+import {
+  completeTournamentMatch,
+  startTournament as startTournamentService,
+  startTournamentMatch
+} from "./tournament/advanceWinner";
+import {
+  calculateTournamentProgress,
+  recommendedNextTournamentMatch,
+  teamRestWarning
+} from "./tournament/calculateTournamentProgress";
+import {
+  calculateBracketStandings,
+  calculateTournamentStandings,
+  type BracketStandingsResult
+} from "./tournament/calculateStandings";
+import {
+  createMiniTournament,
+  moveTournamentTeam,
+  resetTournamentProgress,
+  teamLabel,
+  tournamentTeamById,
+  updateTournamentTeamParticipant
+} from "./tournament/createTournament";
+import {
+  hasStartedDownstreamResult,
+  resetTournamentMatchResult
+} from "./tournament/resetDownstreamMatches";
+import { playoffParticipantIds } from "./tournament/refreshPlayoffs";
+import { resolveTournamentTieDraw } from "./tournament/resolveTieDraw";
+import { randomizeTournamentMatchups } from "./tournament/shuffleTeams";
+import { tournamentRankingMatches } from "./tournament/tournamentRanking";
 import { colorForIndex } from "./utils/colors";
 import {
   formatDuration,
@@ -61,7 +104,26 @@ import {
 } from "./utils/time";
 
 type RankingScope = "session" | "allTime";
+type TournamentTab = "overview" | "A" | "B" | "finals";
 type TeamPreviewShape = { teamA: [string, string]; teamB: [string, string] };
+type TeamSelectionContext = {
+  matches: Match[];
+  mode: QueueMode;
+  config: QueueAlgorithmConfig;
+  effectiveSkillByPlayerId?: Record<string, number>;
+};
+
+interface UpNextOption {
+  selectedPlayers: SelectedPlayer[];
+  playerIds: [string, string, string, string];
+  team: TeamPreviewShape;
+  teamPenalty: number;
+  queuePenalty: number;
+  optionScore: number;
+}
+
+const maxUpNextShuffleOptions = 12;
+const queuePositionShuffleWeight = 8;
 
 const queueModeLabels: Record<QueueMode, string> = {
   FAIR_ROTATION: "Fair Rotation",
@@ -145,8 +207,70 @@ function formatMatchTimer(milliseconds: number): string {
   return `${minutes}:${seconds.toString().padStart(2, "0")}`;
 }
 
+function formatShortDate(iso: string | undefined): string {
+  if (!iso) return "";
+  return new Intl.DateTimeFormat(undefined, {
+    month: "short",
+    year: "numeric"
+  }).format(new Date(iso));
+}
+
 function teamPreviewKey(preview: TeamPreviewShape): string {
   return `${preview.teamA.join("|")}::${preview.teamB.join("|")}`;
+}
+
+function playerGroupKey(ids: string[]): string {
+  return [...ids].sort().join("|");
+}
+
+function upNextOptionKey(option: UpNextOption): string {
+  return `${playerGroupKey(option.playerIds)}::${teamPreviewKey(option.team)}`;
+}
+
+function selectedPlayerIds(
+  selectedPlayers: SelectedPlayer[]
+): [string, string, string, string] | undefined {
+  const ids = selectedPlayers.map((selected) => selected.sessionPlayer.playerId);
+  return isFourPlayers(ids) ? ids : undefined;
+}
+
+function compareUpNextOptions(a: UpNextOption, b: UpNextOption): number {
+  const scoreDifference = a.optionScore - b.optionScore;
+  if (Math.abs(scoreDifference) > 0.001) return scoreDifference;
+
+  const teamDifference = a.teamPenalty - b.teamPenalty;
+  if (Math.abs(teamDifference) > 0.001) return teamDifference;
+
+  if (a.queuePenalty !== b.queuePenalty) return a.queuePenalty - b.queuePenalty;
+  return upNextOptionKey(a).localeCompare(upNextOptionKey(b));
+}
+
+function buildTeamOptionsForGroup(
+  selectedPlayers: SelectedPlayer[],
+  rankByPlayerId: Map<string, number>,
+  context: TeamSelectionContext
+): UpNextOption[] {
+  const ids = selectedPlayerIds(selectedPlayers);
+  if (!ids) return [];
+
+  const queuePenalty = ids.reduce(
+    (sum, playerId) => sum + (rankByPlayerId.get(playerId) ?? 999),
+    0
+  );
+
+  return generateTeamCombinations(ids)
+    .map((team) => {
+      const teamPenalty = calculateCombinationPenalty(team, context);
+      return {
+        selectedPlayers,
+        playerIds: ids,
+        team,
+        teamPenalty,
+        queuePenalty,
+        optionScore: teamPenalty + queuePenalty * queuePositionShuffleWeight
+      };
+    })
+    .sort(compareUpNextOptions);
 }
 
 function samePlayers(a: string[], b: string[]): boolean {
@@ -219,13 +343,22 @@ function App() {
   const { data, setData, ready, importData } = usePersistentAppData();
   const [view, setView] = useState<NavView>("courts");
   const [rankingScope, setRankingScope] = useState<RankingScope>("session");
+  const [tournamentTab, setTournamentTab] = useState<TournamentTab>("overview");
+  const [selectedTournamentId, setSelectedTournamentId] = useState<string | undefined>();
+  const [finishTournamentMatchId, setFinishTournamentMatchId] = useState<string | undefined>();
+  const [tournamentRandomizing, setTournamentRandomizing] = useState(false);
   const [clock, setClock] = useState(nowIso());
   const [addPlayerOpen, setAddPlayerOpen] = useState(false);
   const [finishMatchId, setFinishMatchId] = useState<string | undefined>();
   const [profilePlayerId, setProfilePlayerId] = useState<string | undefined>();
   const [replaceMatchId, setReplaceMatchId] = useState<string | undefined>();
+  const [replaceUpNextOpen, setReplaceUpNextOpen] = useState(false);
   const [toast, setToast] = useState<string | undefined>();
-  const [upNextShuffleOffset, setUpNextShuffleOffset] = useState(0);
+  const [manualUpNextPlayerIds, setManualUpNextPlayerIds] = useState<
+    [string, string, string, string] | undefined
+  >();
+  const [upNextPlayerShuffleOffset, setUpNextPlayerShuffleOffset] = useState(0);
+  const [upNextTeamShuffleOffset, setUpNextTeamShuffleOffset] = useState(0);
 
   useEffect(() => {
     const timer = window.setInterval(() => setClock(nowIso()), 1000);
@@ -285,6 +418,51 @@ function App() {
     [activeSession, data.matches]
   );
 
+  const currentTournament = useMemo(
+    () =>
+      [...data.tournaments]
+        .reverse()
+        .find((tournament) => tournament.status !== "COMPLETED"),
+    [data.tournaments]
+  );
+
+  const selectedTournament = useMemo(
+    () =>
+      selectedTournamentId
+        ? data.tournaments.find((tournament) => tournament.id === selectedTournamentId)
+        : undefined,
+    [data.tournaments, selectedTournamentId]
+  );
+
+  const visibleTournament = selectedTournament ?? currentTournament;
+
+  const completedTournaments = useMemo(
+    () =>
+      data.tournaments
+        .filter((tournament) => tournament.status === "COMPLETED")
+        .sort(
+          (a, b) =>
+            new Date(b.completedAt ?? b.createdAt).getTime() -
+            new Date(a.completedAt ?? a.createdAt).getTime()
+        ),
+    [data.tournaments]
+  );
+
+  const tournamentMatchesForRankings = useMemo(
+    () => tournamentRankingMatches(data.tournaments),
+    [data.tournaments]
+  );
+
+  const allTimeRankingMatches = useMemo(
+    () => [...data.matches, ...tournamentMatchesForRankings],
+    [data.matches, tournamentMatchesForRankings]
+  );
+
+  const finishTournamentMatch =
+    visibleTournament && finishTournamentMatchId
+      ? visibleTournament.matches.find((match) => match.id === finishTournamentMatchId)
+      : undefined;
+
   const completedCurrentMatches = useMemo(
     () => currentMatches.filter((match) => match.completedAt),
     [currentMatches]
@@ -332,12 +510,17 @@ function App() {
   const allTimeLeaderboard = useMemo(
     () =>
       sortLeaderboard(
-        buildLeaderboard(data.players, data.matches, {
+        buildLeaderboard(data.players, allTimeRankingMatches, {
           minimumRankedGames: data.settings.minimumRankedGames,
           waitByPlayerId: allTimeWaitMap
         })
       ),
-    [allTimeWaitMap, data.matches, data.players, data.settings.minimumRankedGames]
+    [
+      allTimeRankingMatches,
+      allTimeWaitMap,
+      data.players,
+      data.settings.minimumRankedGames
+    ]
   );
 
   const allTimeStatsByPlayerId = useMemo(
@@ -364,99 +547,6 @@ function App() {
     [sessionLeaderboard]
   );
 
-  const previewAllocations = useMemo(() => {
-    if (!activeSession) return [];
-    return allocateAvailableCourts(
-      currentCourts,
-      currentSessionPlayers,
-      clock,
-      activeSession.queueMode,
-      queueConfigFor(data.settings)
-    );
-  }, [activeSession, clock, currentCourts, currentSessionPlayers, data.settings]);
-
-  const previewTeamsByCourtId = useMemo(() => {
-    if (!activeSession) return {};
-    const effectiveSkillByPlayerId = buildEffectiveSkillMap(
-      data.players,
-      allTimeStatsByPlayerId
-    );
-    return previewAllocations.reduce<
-      Record<string, ReturnType<typeof selectBestTeams>>
-    >((map, allocation) => {
-      const ids = allocation.selectedPlayers.map(
-        (selected) => selected.sessionPlayer.playerId
-      );
-      if (isFourPlayers(ids)) {
-        map[allocation.court.id] = selectBestTeams(ids, {
-          matches: data.matches,
-          mode: activeSession.queueMode,
-          config: queueConfigFor(data.settings),
-          effectiveSkillByPlayerId
-        });
-      }
-      return map;
-    }, {});
-  }, [
-    activeSession,
-    allTimeStatsByPlayerId,
-    data.matches,
-    data.players,
-    data.settings,
-    previewAllocations
-  ]);
-
-  const upNextSelected = useMemo(() => {
-    if (!activeSession) return [];
-    return selectNextPlayers(
-      currentSessionPlayers,
-      clock,
-      activeSession.queueMode,
-      queueConfigFor(data.settings),
-      4
-    );
-  }, [activeSession, clock, currentSessionPlayers, data.settings]);
-
-  const upNextPlayerIds = useMemo(
-    () => upNextSelected.map((selected) => selected.sessionPlayer.playerId),
-    [upNextSelected]
-  );
-
-  const upNextKey = upNextPlayerIds.join("|");
-
-  useEffect(() => {
-    setUpNextShuffleOffset(0);
-  }, [upNextKey]);
-
-  const upNextTeamOptions = useMemo<TeamPreviewShape[]>(() => {
-    if (!isFourPlayers(upNextPlayerIds) || !activeSession) return [];
-
-    const best = selectBestTeams(upNextPlayerIds, {
-      matches: data.matches,
-      mode: activeSession.queueMode,
-      config: queueConfigFor(data.settings),
-      effectiveSkillByPlayerId: buildEffectiveSkillMap(data.players, allTimeStatsByPlayerId)
-    });
-    const combinations = generateTeamCombinations(upNextPlayerIds);
-    const bestKey = teamPreviewKey(best);
-
-    return [
-      { teamA: best.teamA, teamB: best.teamB },
-      ...combinations.filter((combination) => teamPreviewKey(combination) !== bestKey)
-    ];
-  }, [
-    activeSession,
-    allTimeStatsByPlayerId,
-    data.matches,
-    data.players,
-    data.settings,
-    upNextPlayerIds
-  ]);
-
-  const upNextTeam = upNextTeamOptions.length
-    ? upNextTeamOptions[upNextShuffleOffset % upNextTeamOptions.length]
-    : undefined;
-
   const waitingPlayersOrdered = useMemo(
     () =>
       currentSessionPlayers
@@ -464,6 +554,142 @@ function App() {
         .sort((a, b) => a.queueOrder - b.queueOrder),
     [currentSessionPlayers]
   );
+
+  const waitingSelectedPlayerById = useMemo(() => {
+    const config = queueConfigFor(data.settings);
+    return new Map(
+      waitingPlayersOrdered.map((sessionPlayer) => [
+        sessionPlayer.playerId,
+        {
+          sessionPlayer,
+          priority: calculatePlayerPriority(
+            sessionPlayer,
+            waitingPlayersOrdered,
+            clock,
+            config
+          )
+        } satisfies SelectedPlayer
+      ])
+    );
+  }, [clock, data.settings, waitingPlayersOrdered]);
+
+  const effectiveSkillByPlayerId = useMemo(
+    () => buildEffectiveSkillMap(data.players, allTimeStatsByPlayerId),
+    [allTimeStatsByPlayerId, data.players]
+  );
+
+  const teamSelectionContext = useMemo<TeamSelectionContext | undefined>(() => {
+    if (!activeSession) return undefined;
+    return {
+      matches: data.matches,
+      mode: activeSession.queueMode,
+      config: queueConfigFor(data.settings),
+      effectiveSkillByPlayerId
+    };
+  }, [activeSession, data.matches, data.settings, effectiveSkillByPlayerId]);
+
+  const upNextPlayerGroups = useMemo(() => {
+    if (!activeSession) return [];
+    return selectNextPlayerGroups(
+      currentSessionPlayers,
+      clock,
+      activeSession.queueMode,
+      queueConfigFor(data.settings),
+      4,
+      maxUpNextShuffleOptions
+    );
+  }, [activeSession, clock, currentSessionPlayers, data.settings]);
+
+  const defaultUpNextKey = useMemo(
+    () =>
+      upNextPlayerGroups[0]
+        ?.map((selected) => selected.sessionPlayer.playerId)
+        .join("|") ?? "",
+    [upNextPlayerGroups]
+  );
+
+  useEffect(() => {
+    setUpNextPlayerShuffleOffset(0);
+    setManualUpNextPlayerIds(undefined);
+  }, [defaultUpNextKey]);
+
+  const manualUpNextSelected = useMemo(() => {
+    if (!manualUpNextPlayerIds) return undefined;
+    const selected = manualUpNextPlayerIds
+      .map((playerId) => waitingSelectedPlayerById.get(playerId))
+      .filter((player): player is SelectedPlayer => Boolean(player));
+    return selected.length === 4 ? selected : undefined;
+  }, [manualUpNextPlayerIds, waitingSelectedPlayerById]);
+
+  const upNextSelected = manualUpNextSelected ?? (upNextPlayerGroups.length
+    ? upNextPlayerGroups[upNextPlayerShuffleOffset % upNextPlayerGroups.length]
+    : []);
+
+  const upNextPlayerIds = useMemo(
+    () => upNextSelected.map((selected) => selected.sessionPlayer.playerId),
+    [upNextSelected]
+  );
+
+  const upNextPreferredPlayerIds = selectedPlayerIds(upNextSelected);
+  const upNextKey = upNextPlayerIds.join("|");
+
+  useEffect(() => {
+    setUpNextTeamShuffleOffset(0);
+  }, [upNextKey]);
+
+  const upNextTeamOptions = useMemo<UpNextOption[]>(() => {
+    if (!teamSelectionContext) return [];
+    const rankByPlayerId = new Map(
+      upNextSelected.map((selected, index) => [
+        selected.sessionPlayer.playerId,
+        index
+      ])
+    );
+    return buildTeamOptionsForGroup(
+      upNextSelected,
+      rankByPlayerId,
+      teamSelectionContext
+    );
+  }, [teamSelectionContext, upNextSelected]);
+
+  const upNextTeamOption = upNextTeamOptions.length
+    ? upNextTeamOptions[upNextTeamShuffleOffset % upNextTeamOptions.length]
+    : undefined;
+  const upNextTeam = upNextTeamOption?.team;
+
+  const previewAllocations = useMemo(() => {
+    if (!activeSession) return [];
+    return allocateAvailableCourts(
+      currentCourts,
+      currentSessionPlayers,
+      clock,
+      activeSession.queueMode,
+      queueConfigFor(data.settings),
+      upNextPreferredPlayerIds
+    );
+  }, [
+    activeSession,
+    clock,
+    currentCourts,
+    currentSessionPlayers,
+    data.settings,
+    upNextPreferredPlayerIds
+  ]);
+
+  const previewTeamsByCourtId = useMemo(() => {
+    if (!teamSelectionContext) return {};
+    return previewAllocations.reduce<
+      Record<string, ReturnType<typeof selectBestTeams>>
+    >((map, allocation) => {
+      const ids = allocation.selectedPlayers.map(
+        (selected) => selected.sessionPlayer.playerId
+      );
+      if (isFourPlayers(ids)) {
+        map[allocation.court.id] = selectBestTeams(ids, teamSelectionContext);
+      }
+      return map;
+    }, {});
+  }, [previewAllocations, teamSelectionContext]);
 
   const upNextPlayerIdSet = useMemo(
     () => new Set(upNextPlayerIds),
@@ -649,7 +875,11 @@ function App() {
     if (!keepModalOpen) setAddPlayerOpen(false);
   }
 
-  function startMatches(courtIds?: string[], teamOverride?: TeamPreviewShape) {
+  function startMatches(
+    courtIds?: string[],
+    teamOverride?: TeamPreviewShape,
+    preferredFirstPlayerIds?: [string, string, string, string]
+  ) {
     if (!activeSession) return;
     setData((current) => {
       const session = current.sessions.find((item) => item.id === activeSession.id);
@@ -670,7 +900,8 @@ function App() {
         sessionPlayers,
         startedAt,
         session.queueMode,
-        queueConfigFor(current.settings)
+        queueConfigFor(current.settings),
+        preferredFirstPlayerIds
       );
       if (allocations.length === 0) return current;
 
@@ -702,7 +933,8 @@ function App() {
           effectiveSkillByPlayerId
         });
         const teams =
-          teamOverride && allocations.length === 1 && samePlayers(playerIds, [...teamOverride.teamA, ...teamOverride.teamB])
+          teamOverride &&
+          samePlayers(playerIds, [...teamOverride.teamA, ...teamOverride.teamB])
             ? teamOverride
             : generatedTeams;
         return {
@@ -1084,6 +1316,19 @@ function App() {
     setReplaceMatchId(undefined);
   }
 
+  function replaceUpNextPlayer(outgoingPlayerId: string, incomingPlayerId: string) {
+    const playerIds = selectedPlayerIds(upNextSelected);
+    if (!playerIds || playerIds.includes(incomingPlayerId)) return;
+    const nextPlayerIds = playerIds.map((playerId) =>
+      playerId === outgoingPlayerId ? incomingPlayerId : playerId
+    );
+    if (!isFourPlayers(nextPlayerIds) || nextPlayerIds.includes(outgoingPlayerId)) return;
+
+    setManualUpNextPlayerIds(nextPlayerIds);
+    setUpNextTeamShuffleOffset(0);
+    setReplaceUpNextOpen(false);
+  }
+
   function updateSessionMode(queueMode: QueueMode) {
     if (!activeSession) return;
     setData((current) => ({
@@ -1259,6 +1504,867 @@ function App() {
     });
   }
 
+  function upsertTournament(
+    current: AppData,
+    tournament: Tournament
+  ): AppData {
+    const exists = current.tournaments.some((item) => item.id === tournament.id);
+    return {
+      ...current,
+      tournaments: exists
+        ? current.tournaments.map((item) =>
+            item.id === tournament.id ? tournament : item
+          )
+        : [...current.tournaments, tournament]
+    };
+  }
+
+  function updateTournament(
+    tournamentId: string,
+    updater: (tournament: Tournament, players: Player[]) => Tournament,
+    undoLabel?: string
+  ) {
+    setData((current) => {
+      const tournament = current.tournaments.find((item) => item.id === tournamentId);
+      if (!tournament) return current;
+      const nextTournament = updater(tournament, current.players);
+      const next = upsertTournament(current, nextTournament);
+      return undoLabel ? withUndo(current, undoLabel, next) : next;
+    });
+  }
+
+  function createTournamentFromPreset() {
+    const createdAt = nowIso();
+    const tournamentId = uid("tournament");
+    setData((current) => ({
+      ...current,
+      tournaments: [
+        ...current.tournaments,
+        createMiniTournament(current.players, createdAt, () => tournamentId)
+      ]
+    }));
+    setSelectedTournamentId(tournamentId);
+    setTournamentTab("overview");
+    setView("tournament");
+  }
+
+  function randomizeTournament(tournamentId: string) {
+    setTournamentRandomizing(true);
+    window.navigator.vibrate?.(12);
+    updateTournament(tournamentId, (tournament) =>
+      randomizeTournamentMatchups(tournament)
+    );
+    window.setTimeout(() => setTournamentRandomizing(false), 420);
+  }
+
+  function beginTournament(tournamentId: string) {
+    if (
+      !window.confirm(
+        "Start Tournament?\n\nThe match schedule will be locked once the tournament starts."
+      )
+    ) {
+      return;
+    }
+    updateTournament(
+      tournamentId,
+      (tournament) => startTournamentService(tournament, nowIso()),
+      "Tournament started"
+    );
+  }
+
+  function startTournamentMatchAction(tournamentId: string, matchId: string) {
+    updateTournament(
+      tournamentId,
+      (tournament) => startTournamentMatch(tournament, matchId, nowIso()),
+      "Tournament match started"
+    );
+  }
+
+  function recordTournamentWinner(
+    tournamentId: string,
+    matchId: string,
+    winnerTeamId: string,
+    team1Score?: number,
+    team2Score?: number
+  ) {
+    const tournament = data.tournaments.find((item) => item.id === tournamentId);
+    const match = tournament?.matches.find((item) => item.id === matchId);
+    if (!tournament || !match) return;
+    const completedAt = nowIso();
+    const simulatedTournament = completeTournamentMatch(
+      tournament,
+      matchId,
+      winnerTeamId,
+      completedAt,
+      team1Score,
+      team2Score
+    );
+    const playoffParticipantsWillChange =
+      match.stage === "ROUND_ROBIN" &&
+      playoffParticipantIds(tournament).join("|") !==
+        playoffParticipantIds(simulatedTournament).join("|");
+
+    if (
+      match.winnerTeamId &&
+      (hasStartedDownstreamResult(tournament, match.code) ||
+        playoffParticipantsWillChange) &&
+      !window.confirm(
+        match.stage === "ROUND_ROBIN"
+          ? "Changing this result may change the teams that qualified for the semifinals.\n\nAffected playoff matches may need to be reset.\n\nContinue?"
+          : "Changing this result will reset later matches affected by this result.\n\nContinue?"
+      )
+    ) {
+      return;
+    }
+
+    updateTournament(
+      tournamentId,
+      (currentTournament) =>
+        completeTournamentMatch(
+          currentTournament,
+          matchId,
+          winnerTeamId,
+          completedAt,
+          team1Score,
+          team2Score
+        ),
+      "Tournament result saved"
+    );
+    setFinishTournamentMatchId(undefined);
+    setToast("Tournament result saved");
+  }
+
+  function undoTournamentResult(tournamentId: string, matchId: string) {
+    updateTournament(
+      tournamentId,
+      (tournament) => resetTournamentMatchResult(tournament, matchId),
+      "Tournament result undone"
+    );
+    setToast("Tournament result undone");
+  }
+
+  function resetTournament(tournamentId: string) {
+    const tournament = data.tournaments.find((item) => item.id === tournamentId);
+    if (!tournament) return;
+    const message =
+      tournament.status === "SETUP"
+        ? "Reset matchups to the current team order?"
+        : "Reset Tournament?\n\nAll tournament results and bracket progress will be removed.";
+    if (!window.confirm(message)) return;
+    updateTournament(
+      tournamentId,
+      (currentTournament) => resetTournamentProgress(currentTournament),
+      "Tournament reset"
+    );
+    setTournamentTab("overview");
+  }
+
+  function updateTournamentName(tournamentId: string, name: string) {
+    updateTournament(tournamentId, (tournament) =>
+      tournament.status === "SETUP"
+        ? { ...tournament, name }
+        : tournament
+    );
+  }
+
+  function updateTournamentRankSetting(tournamentId: string, enabled: boolean) {
+    updateTournament(tournamentId, (tournament) => ({
+      ...tournament,
+      countResultsInRankings: enabled
+    }));
+  }
+
+  function updateTournamentTeamName(
+    tournamentId: string,
+    teamId: string,
+    slot: "player1" | "player2",
+    name: string
+  ) {
+    updateTournament(tournamentId, (tournament, players) =>
+      updateTournamentTeamParticipant(tournament, teamId, slot, name, players)
+    );
+  }
+
+  function moveTournamentSetupTeam(
+    tournamentId: string,
+    bracket: TournamentBracket,
+    teamId: string,
+    direction: -1 | 1
+  ) {
+    updateTournament(tournamentId, (tournament) =>
+      moveTournamentTeam(tournament, bracket, teamId, direction)
+    );
+  }
+
+  function resolveTieDrawAction(
+    tournamentId: string,
+    bracket: TournamentBracket,
+    drawGroupKey: string
+  ) {
+    if (
+      !window.confirm(
+        "These teams remain tied after all tournament tiebreakers.\n\nA random draw will determine final placement."
+      )
+    ) {
+      return;
+    }
+
+    updateTournament(
+      tournamentId,
+      (tournament) => resolveTournamentTieDraw(tournament, bracket, drawGroupKey),
+      "Tournament tie resolved"
+    );
+    setToast("Tournament tie resolved");
+  }
+
+  function renderTournamentHistoryList() {
+    if (completedTournaments.length === 0) {
+      return <p className="muted">Completed tournaments will show here.</p>;
+    }
+
+    return (
+      <div className="tournament-history-list">
+        {completedTournaments.map((tournament) => {
+          const champion = tournamentTeamById(tournament, tournament.championTeamId);
+          const championship = tournament.matches.find(
+            (match) => match.stage === "CHAMPIONSHIP"
+          );
+          const runnerUpId =
+            championship?.winnerTeamId === championship?.team1Id
+              ? championship?.team2Id
+              : championship?.team1Id;
+          const runnerUp = tournamentTeamById(tournament, runnerUpId);
+          const standings = calculateTournamentStandings(tournament);
+          const semifinalists = tournament.matches
+            .filter((match) => match.stage === "SEMIFINAL")
+            .flatMap((match) => [match.team1Id, match.team2Id])
+            .filter((teamId): teamId is string => Boolean(teamId))
+            .map((teamId) => tournamentTeamById(tournament, teamId))
+            .filter((team): team is TournamentTeam => Boolean(team));
+          return (
+            <article className="history-card tournament-history-card" key={tournament.id}>
+              <strong>{tournament.name}</strong>
+              <span>{formatShortDate(tournament.completedAt ?? tournament.createdAt)}</span>
+              <small>Champion: {teamLabel(champion)}</small>
+              <small>Runner-Up: {teamLabel(runnerUp)}</small>
+              <small>Bracket A Winner: {teamLabel(tournamentTeamById(tournament, standings.A.qualifiers?.[0]))}</small>
+              <small>Bracket B Winner: {teamLabel(tournamentTeamById(tournament, standings.B.qualifiers?.[0]))}</small>
+              <small>
+                Semifinalists: {semifinalists.map(teamLabel).join(", ") || "TBD"}
+              </small>
+              <button
+                type="button"
+                className="secondary compact"
+                onClick={() => {
+                  setSelectedTournamentId(tournament.id);
+                  setTournamentTab("overview");
+                }}
+              >
+                View Bracket &gt;
+              </button>
+            </article>
+          );
+        })}
+      </div>
+    );
+  }
+
+  function renderTournamentHome() {
+    return (
+      <div
+        className={
+          tournamentRandomizing
+            ? "stack tournament-stack randomizing"
+            : "stack tournament-stack"
+        }
+      >
+        <section className="tournament-hero">
+          <div>
+            <p className="eyebrow">Tournament</p>
+            <h1>Mini Tournament</h1>
+            <p>8 Teams · 2 Groups · 15 Matches</p>
+          </div>
+          <Trophy size={44} aria-hidden="true" />
+        </section>
+
+        <section className="section-panel">
+          <div className="section-heading">
+            <p className="eyebrow">Preset</p>
+            <h2>Upcoming Mini Pickleball Tournament</h2>
+          </div>
+          <button className="primary full" type="button" onClick={createTournamentFromPreset}>
+            <Trophy size={18} aria-hidden="true" />
+            Use Mini Tournament Preset
+          </button>
+        </section>
+
+        <section className="section-panel">
+          <div className="section-heading">
+            <p className="eyebrow">Tournament History</p>
+            <h2>Saved Results</h2>
+          </div>
+          {renderTournamentHistoryList()}
+        </section>
+      </div>
+    );
+  }
+
+  function renderStandingsTable(
+    tournament: Tournament,
+    standings: BracketStandingsResult
+  ) {
+    return (
+      <div className="standings-wrap">
+        <table className="standings-table">
+          <thead>
+            <tr>
+              <th>#</th>
+              <th>Team</th>
+              <th>GP</th>
+              <th>W</th>
+              <th>L</th>
+              <th>PF</th>
+              <th>PA</th>
+              <th>+/-</th>
+            </tr>
+          </thead>
+          <tbody>
+            {standings.standings.map((standing) => (
+              <TournamentStandingRow
+                key={standing.teamId}
+                tournament={tournament}
+                standing={standing}
+              />
+            ))}
+          </tbody>
+        </table>
+        {standings.unresolvedTieGroups.length > 0 && (
+          <div className="tie-draw-list">
+            {standings.unresolvedTieGroups.map((group) => (
+              <button
+                key={group.key}
+                type="button"
+                className="secondary compact"
+                onClick={() =>
+                  resolveTieDrawAction(tournament.id, standings.bracket, group.key)
+                }
+              >
+                <Shuffle size={18} aria-hidden="true" />
+                Resolve Tie
+              </button>
+            ))}
+          </div>
+        )}
+      </div>
+    );
+  }
+
+  function renderTournamentBracket(tournament: Tournament, bracket: TournamentBracket) {
+    const standings = calculateBracketStandings(tournament, bracket);
+    const teams = bracket === "A" ? tournament.bracketA : tournament.bracketB;
+    const nextMatch =
+      standings.roundRobinMatches.find((match) => match.status === "PLAYING") ??
+      [...standings.roundRobinMatches]
+        .filter((match) => match.status === "READY")
+        .sort((a, b) => {
+          const aWarning = teamRestWarning(tournament, a) ? 1 : 0;
+          const bWarning = teamRestWarning(tournament, b) ? 1 : 0;
+          if (aWarning !== bWarning) return aWarning - bWarning;
+          return (a.scheduledOrder ?? a.order) - (b.scheduledOrder ?? b.order);
+        })[0];
+
+    return (
+      <div className="tournament-round-stack">
+        <section className="section-panel">
+          <div className="section-heading">
+            <p className="eyebrow">Bracket {bracket}</p>
+            <h2>Round Robin</h2>
+          </div>
+          <div className="tournament-team-list">
+            {teams.map((team, index) => (
+              <span key={team.id}>
+                <strong>{index + 1}</strong>
+                {teamLabel(team)}
+              </span>
+            ))}
+          </div>
+        </section>
+
+        <section className="section-panel">
+          <div className="section-heading">
+            <p className="eyebrow">Bracket {bracket}</p>
+            <h2>Standings</h2>
+          </div>
+          {renderStandingsTable(tournament, standings)}
+        </section>
+
+        {nextMatch && tournament.status !== "COMPLETED" && (
+          <section className="section-panel">
+            <div className="section-heading">
+              <p className="eyebrow">Recommended Next Match</p>
+              <h2>
+                Match {nextMatch.scheduledOrder ?? nextMatch.order} of{" "}
+                {standings.totalMatches}
+              </h2>
+            </div>
+            <TournamentMatchCard
+              tournament={tournament}
+              match={nextMatch}
+              clock={clock}
+              prominent
+              restWarning={teamRestWarning(tournament, nextMatch)}
+              onStart={() => startTournamentMatchAction(tournament.id, nextMatch.id)}
+              onFinish={() => setFinishTournamentMatchId(nextMatch.id)}
+              onUndo={() => undoTournamentResult(tournament.id, nextMatch.id)}
+              onChangeResult={() => setFinishTournamentMatchId(nextMatch.id)}
+            />
+          </section>
+        )}
+
+        <section className="section-panel">
+          <div className="section-heading">
+            <p className="eyebrow">Matches</p>
+            <h2>
+              {standings.completedMatches} / {standings.totalMatches} Complete
+            </h2>
+          </div>
+          <div className="tournament-match-list">
+            {standings.roundRobinMatches.map((match) => (
+              <TournamentMatchCard
+                key={match.id}
+                tournament={tournament}
+                match={match}
+                clock={clock}
+                restWarning={teamRestWarning(tournament, match)}
+                onStart={() => startTournamentMatchAction(tournament.id, match.id)}
+                onFinish={() => setFinishTournamentMatchId(match.id)}
+                onUndo={() => undoTournamentResult(tournament.id, match.id)}
+                onChangeResult={() => setFinishTournamentMatchId(match.id)}
+              />
+            ))}
+          </div>
+        </section>
+      </div>
+    );
+  }
+
+  function renderTournamentFinals(tournament: Tournament) {
+    const semifinals = tournament.matches
+      .filter((match) => match.stage === "SEMIFINAL")
+      .sort((a, b) => a.order - b.order);
+    const championship = tournament.matches.find(
+      (match) => match.stage === "CHAMPIONSHIP"
+    );
+
+    return (
+      <div className="tournament-round-stack">
+        <section className="section-panel">
+          <div className="section-heading">
+            <p className="eyebrow">Crossover Semifinals</p>
+            <h2>A1 vs B2 · B1 vs A2</h2>
+          </div>
+          <div className="tournament-match-list">
+            {semifinals.map((match) => (
+              <TournamentMatchCard
+                key={match.id}
+                tournament={tournament}
+                match={match}
+                clock={clock}
+                helperText={
+                  match.code === "SF1"
+                    ? "Bracket A #1 vs Bracket B #2"
+                    : "Bracket B #1 vs Bracket A #2"
+                }
+                onStart={() => startTournamentMatchAction(tournament.id, match.id)}
+                onFinish={() => setFinishTournamentMatchId(match.id)}
+                onUndo={() => undoTournamentResult(tournament.id, match.id)}
+                onChangeResult={() => setFinishTournamentMatchId(match.id)}
+              />
+            ))}
+          </div>
+        </section>
+
+        <div className="bracket-arrow" aria-hidden="true">
+          ↓
+        </div>
+
+        {championship && (
+          <section className="section-panel championship-panel">
+            <div className="section-heading">
+              <p className="eyebrow">Championship</p>
+              <h2>
+                {tournament.status === "COMPLETED" ? "Champion Crowned" : "Final Match"}
+              </h2>
+            </div>
+            <TournamentMatchCard
+              tournament={tournament}
+              match={championship}
+              clock={clock}
+              prominent
+              helperText="Semifinal 1 winner vs Semifinal 2 winner"
+              onStart={() => startTournamentMatchAction(tournament.id, championship.id)}
+              onFinish={() => setFinishTournamentMatchId(championship.id)}
+              onUndo={() => undoTournamentResult(tournament.id, championship.id)}
+              onChangeResult={() => setFinishTournamentMatchId(championship.id)}
+            />
+          </section>
+        )}
+      </div>
+    );
+  }
+
+  function renderTournament() {
+    const tournament = visibleTournament;
+    if (!tournament) return renderTournamentHome();
+
+    const progress = calculateTournamentProgress(tournament);
+    const champion = tournamentTeamById(tournament, tournament.championTeamId);
+    const standings = calculateTournamentStandings(tournament);
+    const nextMatch = recommendedNextTournamentMatch(tournament);
+
+    return (
+      <div
+        className={
+          tournamentRandomizing
+            ? "stack tournament-stack randomizing"
+            : "stack tournament-stack"
+        }
+      >
+        <section
+          className={
+            tournament.status === "COMPLETED"
+              ? "tournament-hero complete"
+              : "tournament-hero"
+          }
+        >
+          <div>
+            <p className="eyebrow">Mini Tournament</p>
+            <h1>
+              {tournament.status === "COMPLETED"
+                ? "Tournament Champions"
+                : tournament.name}
+            </h1>
+            {champion ? (
+              <h2>{teamLabel(champion)}</h2>
+            ) : (
+              <p>8 Teams · 12 Group Matches · 3 Playoff Matches</p>
+            )}
+          </div>
+          <span className="tournament-status-pill">{tournament.status}</span>
+        </section>
+
+        <div className="segmented" role="tablist" aria-label="Tournament view">
+          {(["overview", "A", "B", "finals"] as const).map((tab) => (
+            <button
+              type="button"
+              className={tournamentTab === tab ? "selected" : ""}
+              onClick={() => setTournamentTab(tab)}
+              key={tab}
+            >
+              {tab === "overview" ? "Overview" : tab === "finals" ? "Finals" : tab}
+            </button>
+          ))}
+        </div>
+
+        {selectedTournament?.status === "COMPLETED" && currentTournament && (
+          <button
+            type="button"
+            className="secondary compact"
+            onClick={() => {
+              setSelectedTournamentId(currentTournament.id);
+              setTournamentTab("overview");
+            }}
+          >
+            Back to Current Tournament
+          </button>
+        )}
+
+        {tournamentTab === "A" ? (
+          <>
+            {tournament.status === "SETUP" && (
+              <TournamentSetupEditor
+                tournament={tournament}
+                bracket="A"
+                onNameChange={(name) => updateTournamentName(tournament.id, name)}
+                onRankSettingChange={(enabled) =>
+                  updateTournamentRankSetting(tournament.id, enabled)
+                }
+                onTeamNameChange={(teamId, slot, name) =>
+                  updateTournamentTeamName(tournament.id, teamId, slot, name)
+                }
+                onMoveTeam={(teamId, direction) =>
+                  moveTournamentSetupTeam(tournament.id, "A", teamId, direction)
+                }
+              />
+            )}
+            {renderTournamentBracket(tournament, "A")}
+          </>
+        ) : tournamentTab === "B" ? (
+          <>
+            {tournament.status === "SETUP" && (
+              <TournamentSetupEditor
+                tournament={tournament}
+                bracket="B"
+                onNameChange={(name) => updateTournamentName(tournament.id, name)}
+                onRankSettingChange={(enabled) =>
+                  updateTournamentRankSetting(tournament.id, enabled)
+                }
+                onTeamNameChange={(teamId, slot, name) =>
+                  updateTournamentTeamName(tournament.id, teamId, slot, name)
+                }
+                onMoveTeam={(teamId, direction) =>
+                  moveTournamentSetupTeam(tournament.id, "B", teamId, direction)
+                }
+              />
+            )}
+            {renderTournamentBracket(tournament, "B")}
+          </>
+        ) : tournamentTab === "finals" ? (
+          renderTournamentFinals(tournament)
+        ) : (
+          <>
+            {tournament.status === "SETUP" && (
+              <section
+                className={
+                  tournamentRandomizing
+                    ? "section-panel tournament-setup randomizing"
+                    : "section-panel tournament-setup"
+                }
+              >
+                <div className="section-heading">
+                  <p className="eyebrow">Setup</p>
+                  <h2>Matchups</h2>
+                </div>
+                <label>
+                  Tournament Name
+                  <input
+                    value={tournament.name}
+                    onChange={(event) =>
+                      updateTournamentName(tournament.id, event.target.value)
+                    }
+                  />
+                </label>
+                <label className="switch-row">
+                  <span>Count Tournament Results in Player Rankings</span>
+                  <input
+                    type="checkbox"
+                    checked={tournament.countResultsInRankings}
+                    onChange={(event) =>
+                      updateTournamentRankSetting(tournament.id, event.target.checked)
+                    }
+                  />
+                </label>
+                <div className="tournament-controls">
+                  <button
+                    type="button"
+                    className="secondary"
+                    onClick={() => randomizeTournament(tournament.id)}
+                  >
+                    <Shuffle size={18} aria-hidden="true" />
+                    Randomize Match Order
+                  </button>
+                  <button
+                    type="button"
+                    className="primary"
+                    onClick={() => beginTournament(tournament.id)}
+                  >
+                    <Play size={18} aria-hidden="true" />
+                    Start Tournament
+                  </button>
+                  <button
+                    type="button"
+                    className="danger"
+                    onClick={() => resetTournament(tournament.id)}
+                  >
+                    <RotateCcw size={18} aria-hidden="true" />
+                    Reset Matchups
+                  </button>
+                </div>
+              </section>
+            )}
+
+            {tournament.status === "SETUP" && (
+              <>
+                <section className="section-panel">
+                  <div className="section-heading">
+                    <p className="eyebrow">Schedule</p>
+                    <h2>Round Robin Groups</h2>
+                  </div>
+                  <dl className="summary-grid">
+                    <div>
+                      <dt>Bracket A</dt>
+                      <dd>{standings.A.totalMatches} matches</dd>
+                    </div>
+                    <div>
+                      <dt>Bracket B</dt>
+                      <dd>{standings.B.totalMatches} matches</dd>
+                    </div>
+                    <div>
+                      <dt>Playoffs</dt>
+                      <dd>3 matches</dd>
+                    </div>
+                    <div>
+                      <dt>Total</dt>
+                      <dd>{progress.totalMatches} matches</dd>
+                    </div>
+                  </dl>
+                </section>
+              </>
+            )}
+
+            <section className="section-panel">
+              <div className="section-heading">
+                <p className="eyebrow">Progress</p>
+                <h2>
+                  {progress.completedMatches} / {progress.totalMatches} Matches
+                </h2>
+              </div>
+              <div className="progress-track" aria-label="Tournament progress">
+                <span style={{ width: `${progress.percent}%` }} />
+              </div>
+              <dl className="summary-grid">
+                <div>
+                  <dt>Bracket A</dt>
+                  <dd>
+                    {progress.bracketACompleted} / {progress.bracketATotal}
+                  </dd>
+                </div>
+                <div>
+                  <dt>Bracket B</dt>
+                  <dd>
+                    {progress.bracketBCompleted} / {progress.bracketBTotal}
+                  </dd>
+                </div>
+                <div>
+                  <dt>Playoffs</dt>
+                  <dd>
+                    {progress.playoffCompleted} / {progress.playoffTotal}
+                  </dd>
+                </div>
+                <div>
+                  <dt>Championship</dt>
+                  <dd>{progress.championshipStatus.replace("_", " ")}</dd>
+                </div>
+                <div>
+                  <dt>Rankings</dt>
+                  <dd>{tournament.countResultsInRankings ? "On" : "Off"}</dd>
+                </div>
+              </dl>
+            </section>
+
+            {nextMatch && tournament.status !== "COMPLETED" && (
+              <section className="section-panel">
+                <div className="section-heading">
+                  <p className="eyebrow">Recommended Next Match</p>
+                  <h2>{nextMatch.label}</h2>
+                </div>
+                <TournamentMatchCard
+                  tournament={tournament}
+                  match={nextMatch}
+                  clock={clock}
+                  prominent
+                  restWarning={teamRestWarning(tournament, nextMatch)}
+                  onStart={() => startTournamentMatchAction(tournament.id, nextMatch.id)}
+                  onFinish={() => setFinishTournamentMatchId(nextMatch.id)}
+                  onUndo={() => undoTournamentResult(tournament.id, nextMatch.id)}
+                  onChangeResult={() => setFinishTournamentMatchId(nextMatch.id)}
+                />
+              </section>
+            )}
+
+            <section className="section-panel">
+              <div className="section-heading">
+                <p className="eyebrow">Group Stage</p>
+                <h2>Qualifiers</h2>
+              </div>
+              <div className="qualifier-grid">
+                <div>
+                  <span>Bracket A #1</span>
+                  <strong>{teamLabel(tournamentTeamById(tournament, standings.A.qualifiers?.[0]))}</strong>
+                </div>
+                <div>
+                  <span>Bracket A #2</span>
+                  <strong>{teamLabel(tournamentTeamById(tournament, standings.A.qualifiers?.[1]))}</strong>
+                </div>
+                <div>
+                  <span>Bracket B #1</span>
+                  <strong>{teamLabel(tournamentTeamById(tournament, standings.B.qualifiers?.[0]))}</strong>
+                </div>
+                <div>
+                  <span>Bracket B #2</span>
+                  <strong>{teamLabel(tournamentTeamById(tournament, standings.B.qualifiers?.[1]))}</strong>
+                </div>
+              </div>
+            </section>
+
+            {renderTournamentFinals(tournament)}
+
+            <section className="section-panel">
+              <div className="section-heading">
+                <p className="eyebrow">Rules</p>
+                <h2>Tiebreakers</h2>
+              </div>
+              <ol className="rules-list">
+                <li>Wins</li>
+                <li>Head-to-head when exactly two teams are tied</li>
+                <li>Point differential</li>
+                <li>Total points scored</li>
+                <li>Saved random draw if still tied</li>
+              </ol>
+            </section>
+
+            <section className="section-panel">
+              <div className="section-heading">
+                <p className="eyebrow">Tournament History</p>
+                <h2>Saved Results</h2>
+              </div>
+              {renderTournamentHistoryList()}
+            </section>
+
+            {tournament.status !== "SETUP" && (
+              <section className="section-panel">
+                <div className="section-heading">
+                  <p className="eyebrow">Controls</p>
+                  <h2>Tournament</h2>
+                </div>
+                <div className="button-grid">
+                  <button
+                    type="button"
+                    className="secondary"
+                    onClick={() => setTournamentTab("A")}
+                  >
+                    Bracket A
+                  </button>
+                  <button
+                    type="button"
+                    className="secondary"
+                    onClick={() => setTournamentTab("B")}
+                  >
+                    Bracket B
+                  </button>
+                  <button
+                    type="button"
+                    className="secondary"
+                    onClick={() => setTournamentTab("finals")}
+                  >
+                    Finals
+                  </button>
+                  <button
+                    type="button"
+                    className="danger"
+                    onClick={() => resetTournament(tournament.id)}
+                  >
+                    Reset Tournament
+                  </button>
+                </div>
+              </section>
+            )}
+          </>
+        )}
+      </div>
+    );
+  }
+
   function renderCourts() {
     if (!activeSession) return null;
     const availableEmptyCourts = currentCourts.filter((court) => !court.activeMatchId);
@@ -1314,7 +2420,11 @@ function App() {
             </p>
           </div>
           {previewAllocations.length > 0 && (
-            <button className="primary compact" type="button" onClick={() => startMatches()}>
+            <button
+              className="primary compact"
+              type="button"
+              onClick={() => startMatches(undefined, upNextTeam, upNextPreferredPlayerIds)}
+            >
               <Play size={18} aria-hidden="true" />
               Start {previewAllocations.length}
             </button>
@@ -1333,9 +2443,12 @@ function App() {
               allocation?.selectedPlayers.map(
                 (selected) => selected.sessionPlayer.playerId
               ) ?? [];
+            const allocationPlayerTuple = isFourPlayers(allocationPlayerIds)
+              ? allocationPlayerIds
+              : undefined;
             const preview =
               upNextTeam &&
-              allocationPlayerIds.length === 4 &&
+              allocationPlayerTuple &&
               samePlayers(allocationPlayerIds, upNextPlayerIds)
                 ? upNextTeam
                 : previewTeamsByCourtId[court.id];
@@ -1356,7 +2469,7 @@ function App() {
                     <button
                       className="primary compact"
                       type="button"
-                      onClick={() => startMatches([court.id], preview)}
+                      onClick={() => startMatches([court.id], preview, allocationPlayerTuple)}
                     >
                       <Play size={18} aria-hidden="true" />
                       Start Match
@@ -1419,15 +2532,38 @@ function App() {
                     .join("  ")}
                 </span>
               </div>
-              <button
-                className="secondary compact up-next-shuffle"
-                type="button"
-                onClick={() => setUpNextShuffleOffset((current) => current + 1)}
-                disabled={upNextTeamOptions.length < 2}
-              >
-                <Shuffle size={18} aria-hidden="true" />
-                Shuffle Teams
-              </button>
+              <div className="up-next-actions">
+                <button
+                  className="secondary compact"
+                  type="button"
+                  onClick={() => {
+                    setManualUpNextPlayerIds(undefined);
+                    setUpNextPlayerShuffleOffset((current) => current + 1);
+                  }}
+                  disabled={upNextPlayerGroups.length < 2}
+                >
+                  <Users size={18} aria-hidden="true" />
+                  Shuffle Players
+                </button>
+                <button
+                  className="secondary compact"
+                  type="button"
+                  onClick={() => setReplaceUpNextOpen(true)}
+                  disabled={!upNextPreferredPlayerIds || waitingPlayersOrdered.length <= 4}
+                >
+                  <UserPlus size={18} aria-hidden="true" />
+                  Replace
+                </button>
+                <button
+                  className="secondary compact"
+                  type="button"
+                  onClick={() => setUpNextTeamShuffleOffset((current) => current + 1)}
+                  disabled={upNextTeamOptions.length < 2}
+                >
+                  <Shuffle size={18} aria-hidden="true" />
+                  Shuffle Teams
+                </button>
+              </div>
             </div>
           ) : (
             <div className="up-next-card empty">
@@ -1858,6 +2994,17 @@ function App() {
 
         <section className="section-panel">
           <div className="section-heading">
+            <p className="eyebrow">Directory</p>
+            <h2>Players</h2>
+          </div>
+          <button type="button" className="secondary full" onClick={() => setView("players")}>
+            <Users size={18} aria-hidden="true" />
+            Player Directory
+          </button>
+        </section>
+
+        <section className="section-panel">
+          <div className="section-heading">
             <p className="eyebrow">Settings</p>
             <h2>Rotation and Stats</h2>
           </div>
@@ -2051,12 +3198,13 @@ function App() {
     );
   }
 
-  if (!activeSession) {
+  if (!activeSession && view !== "tournament") {
     return (
       <SetupScreen
         savedPlayers={data.players}
         onCreate={createSession}
         onLoadDemo={loadDemo}
+        onOpenTournament={() => setView("tournament")}
       />
     );
   }
@@ -2069,16 +3217,19 @@ function App() {
           <h1>{view === "courts" ? "Courts" : view[0].toUpperCase() + view.slice(1)}</h1>
         </div>
         <div className="top-actions">
-          <button className="primary compact" type="button" onClick={() => setAddPlayerOpen(true)}>
-            <Plus size={18} aria-hidden="true" />
-            Player
-          </button>
+          {activeSession && (
+            <button className="primary compact" type="button" onClick={() => setAddPlayerOpen(true)}>
+              <Plus size={18} aria-hidden="true" />
+              Player
+            </button>
+          )}
         </div>
       </header>
 
       <main className="content">
         {view === "courts" && renderCourts()}
         {view === "queue" && renderQueue()}
+        {view === "tournament" && renderTournament()}
         {view === "players" && renderPlayers()}
         {view === "rankings" && renderRankings()}
         {view === "more" && renderMore()}
@@ -2131,6 +3282,31 @@ function App() {
         />
       )}
 
+      {replaceUpNextOpen && upNextPreferredPlayerIds && (
+        <ReplaceUpNextPlayerModal
+          selectedPlayers={upNextSelected}
+          playerById={playerById}
+          waitingPlayers={waitingPlayersOrdered}
+          onClose={() => setReplaceUpNextOpen(false)}
+          onReplace={replaceUpNextPlayer}
+        />
+      )}
+
+      {finishTournamentMatch && visibleTournament && (
+        <TournamentWinnerModal
+          tournament={visibleTournament}
+          match={finishTournamentMatch}
+          onClose={() => setFinishTournamentMatchId(undefined)}
+          onWinner={(winnerTeamId) =>
+            recordTournamentWinner(
+              visibleTournament.id,
+              finishTournamentMatch.id,
+              winnerTeamId
+            )
+          }
+        />
+      )}
+
       {toast && (
         <div className="toast" role="status">
           <span>{toast}</span>
@@ -2155,15 +3331,37 @@ interface SetupScreenProps {
     existingPlayerIds?: string[]
   ) => void;
   onLoadDemo: (count: number, courtCount: number) => void;
+  onOpenTournament: () => void;
 }
 
-function SetupScreen({ savedPlayers, onCreate, onLoadDemo }: SetupScreenProps) {
+function SetupScreen({
+  savedPlayers,
+  onCreate,
+  onLoadDemo,
+  onOpenTournament
+}: SetupScreenProps) {
   const [started, setStarted] = useState(false);
   const [name, setName] = useState("Pickleball Session");
   const [courtCount, setCourtCount] = useState(1);
   const [queueMode, setQueueMode] = useState<QueueMode>("FAIR_ROTATION");
   const [playersText, setPlayersText] = useState("");
   const [selectedSaved, setSelectedSaved] = useState<string[]>([]);
+  const savedPlayerIds = savedPlayers.map((player) => player.id);
+  const allSavedSelected =
+    savedPlayerIds.length > 0 &&
+    savedPlayerIds.every((playerId) => selectedSaved.includes(playerId));
+
+  function toggleSavedPlayer(playerId: string, checked: boolean): void {
+    setSelectedSaved((current) =>
+      checked
+        ? [...new Set([...current, playerId])]
+        : current.filter((id) => id !== playerId)
+    );
+  }
+
+  function toggleAllSavedPlayers(checked: boolean): void {
+    setSelectedSaved(checked ? savedPlayerIds : []);
+  }
 
   function submit(event: FormEvent) {
     event.preventDefault();
@@ -2192,6 +3390,10 @@ function SetupScreen({ savedPlayers, onCreate, onLoadDemo }: SetupScreenProps) {
             </button>
             <button className="secondary" type="button" onClick={() => onLoadDemo(12, 2)}>
               Load 12 Player Demo
+            </button>
+            <button className="secondary" type="button" onClick={onOpenTournament}>
+              <Trophy size={18} aria-hidden="true" />
+              Tournament
             </button>
           </div>
         ) : (
@@ -2228,6 +3430,15 @@ function SetupScreen({ savedPlayers, onCreate, onLoadDemo }: SetupScreenProps) {
             {savedPlayers.length > 0 && (
               <fieldset>
                 <legend>Select Players</legend>
+                <label className="check-card select-all-card">
+                  <input
+                    type="checkbox"
+                    checked={allSavedSelected}
+                    onChange={(event) => toggleAllSavedPlayers(event.target.checked)}
+                  />
+                  <Users size={18} aria-hidden="true" />
+                  Select All
+                </label>
                 <div className="saved-player-grid">
                   {savedPlayers.map((player) => (
                     <label className="check-card" key={player.id}>
@@ -2235,11 +3446,7 @@ function SetupScreen({ savedPlayers, onCreate, onLoadDemo }: SetupScreenProps) {
                         type="checkbox"
                         checked={selectedSaved.includes(player.id)}
                         onChange={(event) =>
-                          setSelectedSaved((current) =>
-                            event.target.checked
-                              ? [...current, player.id]
-                              : current.filter((id) => id !== player.id)
-                          )
+                          toggleSavedPlayer(player.id, event.target.checked)
                         }
                       />
                       <Avatar player={player} size="sm" />
@@ -2496,6 +3703,366 @@ function TeamLine({
     </div>
   );
 }
+
+function TournamentStandingRow({
+  tournament,
+  standing
+}: {
+  tournament: Tournament;
+  standing: TournamentTeamStanding;
+}) {
+  const team = tournamentTeamById(tournament, standing.teamId);
+  return (
+    <tr className={standing.qualified ? "qualified" : ""}>
+      <td>{standing.rank}</td>
+      <td>
+        <strong>{teamLabel(team)}</strong>
+        {standing.qualified && <span>Qualified</span>}
+        {standing.tieBreakNote && <small>{standing.tieBreakNote}</small>}
+      </td>
+      <td>{standing.gamesPlayed}</td>
+      <td>{standing.wins}</td>
+      <td>{standing.losses}</td>
+      <td>{standing.pointsFor}</td>
+      <td>{standing.pointsAgainst}</td>
+      <td>{signedDiff(standing.pointDifferential)}</td>
+    </tr>
+  );
+}
+
+interface TournamentSetupEditorProps {
+  tournament: Tournament;
+  bracket: TournamentBracket;
+  onNameChange: (name: string) => void;
+  onRankSettingChange: (enabled: boolean) => void;
+  onTeamNameChange: (
+    teamId: string,
+    slot: "player1" | "player2",
+    name: string
+  ) => void;
+  onMoveTeam: (teamId: string, direction: -1 | 1) => void;
+}
+
+function TournamentSetupEditor({
+  tournament,
+  bracket,
+  onNameChange,
+  onRankSettingChange,
+  onTeamNameChange,
+  onMoveTeam
+}: TournamentSetupEditorProps) {
+  const teams = bracket === "A" ? tournament.bracketA : tournament.bracketB;
+
+  return (
+    <section className="section-panel tournament-editor">
+      <div className="section-heading">
+        <p className="eyebrow">Setup</p>
+        <h2>Bracket {bracket} Teams</h2>
+      </div>
+      <label>
+        Tournament Name
+        <input
+          value={tournament.name}
+          onChange={(event) => onNameChange(event.target.value)}
+        />
+      </label>
+      <label className="switch-row">
+        <span>Count Tournament Results in Player Rankings</span>
+        <input
+          type="checkbox"
+          checked={tournament.countResultsInRankings}
+          onChange={(event) => onRankSettingChange(event.target.checked)}
+        />
+      </label>
+      <div className="setup-team-list">
+        {teams.map((team, index) => (
+          <article className="setup-team-card" key={team.id}>
+            <div className="setup-team-number">{index + 1}</div>
+            <div className="setup-team-fields">
+              <input
+                aria-label={`Bracket ${bracket} team ${index + 1} player 1`}
+                value={team.player1.name}
+                onChange={(event) =>
+                  onTeamNameChange(team.id, "player1", event.target.value)
+                }
+              />
+              <input
+                aria-label={`Bracket ${bracket} team ${index + 1} player 2`}
+                value={team.player2.name}
+                onChange={(event) =>
+                  onTeamNameChange(team.id, "player2", event.target.value)
+                }
+              />
+            </div>
+            <div className="row-actions">
+              <button
+                className="icon-button"
+                type="button"
+                onClick={() => onMoveTeam(team.id, -1)}
+                disabled={index === 0}
+                aria-label={`Move ${teamLabel(team)} up`}
+                title="Move up"
+              >
+                <ArrowUp size={18} aria-hidden="true" />
+              </button>
+              <button
+                className="icon-button"
+                type="button"
+                onClick={() => onMoveTeam(team.id, 1)}
+                disabled={index === teams.length - 1}
+                aria-label={`Move ${teamLabel(team)} down`}
+                title="Move down"
+              >
+                <ArrowDown size={18} aria-hidden="true" />
+              </button>
+            </div>
+          </article>
+        ))}
+      </div>
+    </section>
+  );
+}
+
+function TournamentTeamRow({
+  team,
+  isWinner,
+  isLoser
+}: {
+  team?: TournamentTeam;
+  isWinner: boolean;
+  isLoser: boolean;
+}) {
+  return (
+    <div
+      className={[
+        "tournament-team-row",
+        isWinner ? "winner" : "",
+        isLoser ? "loser" : "",
+        team ? "" : "pending"
+      ]
+        .filter(Boolean)
+        .join(" ")}
+    >
+      <span className="team-result-mark">{isWinner ? "✓" : ""}</span>
+      <strong>{teamLabel(team)}</strong>
+    </div>
+  );
+}
+
+interface TournamentMatchCardProps {
+  tournament: Tournament;
+  match: TournamentMatch;
+  clock: string;
+  prominent?: boolean;
+  restWarning?: string;
+  helperText?: string;
+  onStart: () => void;
+  onFinish: () => void;
+  onUndo: () => void;
+  onChangeResult: () => void;
+}
+
+function TournamentMatchCard({
+  tournament,
+  match,
+  clock,
+  prominent = false,
+  restWarning,
+  helperText,
+  onStart,
+  onFinish,
+  onUndo,
+  onChangeResult
+}: TournamentMatchCardProps) {
+  const team1 = tournamentTeamById(tournament, match.team1Id);
+  const team2 = tournamentTeamById(tournament, match.team2Id);
+  const canStart = tournament.status === "ACTIVE" && match.status === "READY";
+  const canFinish = tournament.status === "ACTIVE" && match.status === "PLAYING";
+  const elapsedMs = match.startedAt ? millisecondsBetween(match.startedAt, clock) : 0;
+
+  return (
+    <article
+      className={[
+        "tournament-match-card",
+        prominent ? "prominent" : "",
+        match.status.toLowerCase()
+      ]
+        .filter(Boolean)
+        .join(" ")}
+    >
+      <header className="tournament-match-header">
+        <div>
+          <p className="eyebrow">{match.stage.replace("_", " ")}</p>
+          <h3>
+            {match.stage === "ROUND_ROBIN" && match.scheduledOrder
+              ? `Match ${match.scheduledOrder}`
+              : match.label}
+          </h3>
+        </div>
+        <span className="tournament-status-pill small">{match.status}</span>
+      </header>
+      {helperText && <p className="muted compact-copy">{helperText}</p>}
+      <div className="tournament-versus">
+        <TournamentTeamRow
+          team={team1}
+          isWinner={match.winnerTeamId === match.team1Id}
+          isLoser={Boolean(match.winnerTeamId && match.winnerTeamId !== match.team1Id)}
+        />
+        <span className="versus">VS</span>
+        <TournamentTeamRow
+          team={team2}
+          isWinner={match.winnerTeamId === match.team2Id}
+          isLoser={Boolean(match.winnerTeamId && match.winnerTeamId !== match.team2Id)}
+        />
+      </div>
+      {match.team1Score !== undefined && match.team2Score !== undefined && (
+        <div className="tournament-score">
+          <span>{match.team1Score}</span>
+          <strong>-</strong>
+          <span>{match.team2Score}</span>
+        </div>
+      )}
+      {match.status === "PENDING" && (
+        <p className="muted compact-copy">Waiting for group stage completion.</p>
+      )}
+      {restWarning && match.status === "READY" && (
+        <p className="warning-copy">{restWarning}</p>
+      )}
+      {match.status === "PLAYING" && (
+        <span className="match-timer tournament-timer">
+          <Timer size={17} aria-hidden="true" />
+          {formatMatchTimer(elapsedMs)}
+        </span>
+      )}
+      {canStart && (
+        <button className="primary full" type="button" onClick={onStart}>
+          <Play size={18} aria-hidden="true" />
+          Start Match
+        </button>
+      )}
+      {canFinish && (
+        <button className="primary full" type="button" onClick={onFinish}>
+          <Trophy size={18} aria-hidden="true" />
+          Finish Match
+        </button>
+      )}
+      {match.status === "COMPLETED" && (
+        <div className="tournament-match-actions">
+          <button className="secondary compact" type="button" onClick={onChangeResult}>
+            <Trophy size={18} aria-hidden="true" />
+            Change Result
+          </button>
+          <button className="secondary compact" type="button" onClick={onUndo}>
+            <RotateCcw size={18} aria-hidden="true" />
+            Undo Result
+          </button>
+        </div>
+      )}
+    </article>
+  );
+}
+
+interface TournamentWinnerModalProps {
+  tournament: Tournament;
+  match: TournamentMatch;
+  onClose: () => void;
+  onWinner: (winnerTeamId: string, team1Score?: number, team2Score?: number) => void;
+}
+
+function TournamentWinnerModal({
+  tournament,
+  match,
+  onClose,
+  onWinner
+}: TournamentWinnerModalProps) {
+  const team1 = tournamentTeamById(tournament, match.team1Id);
+  const team2 = tournamentTeamById(tournament, match.team2Id);
+  const [team1Score, setTeam1Score] = useState(
+    match.team1Score !== undefined ? String(match.team1Score) : ""
+  );
+  const [team2Score, setTeam2Score] = useState(
+    match.team2Score !== undefined ? String(match.team2Score) : ""
+  );
+  const parsedTeam1Score = team1Score.trim() === "" ? undefined : Number(team1Score);
+  const parsedTeam2Score = team2Score.trim() === "" ? undefined : Number(team2Score);
+  const hasValidScores =
+    Number.isFinite(parsedTeam1Score) &&
+    Number.isFinite(parsedTeam2Score) &&
+    parsedTeam1Score !== parsedTeam2Score &&
+    parsedTeam1Score !== undefined &&
+    parsedTeam2Score !== undefined;
+  const scoreWinnerId =
+    hasValidScores && match.team1Id && match.team2Id
+      ? parsedTeam1Score > parsedTeam2Score
+        ? match.team1Id
+        : match.team2Id
+      : undefined;
+
+  return (
+    <Modal title="Who Won?" onClose={onClose}>
+      <div className="finish-options tournament-finish-options">
+        <div className="score-entry">
+          <label>
+            {teamLabel(team1)}
+            <input
+              type="number"
+              min={0}
+              inputMode="numeric"
+              value={team1Score}
+              onChange={(event) => setTeam1Score(event.target.value)}
+            />
+          </label>
+          <label>
+            {teamLabel(team2)}
+            <input
+              type="number"
+              min={0}
+              inputMode="numeric"
+              value={team2Score}
+              onChange={(event) => setTeam2Score(event.target.value)}
+            />
+          </label>
+          <button
+            className="primary full"
+            type="button"
+            disabled={!scoreWinnerId}
+            onClick={() =>
+              scoreWinnerId &&
+              onWinner(scoreWinnerId, parsedTeam1Score, parsedTeam2Score)
+            }
+          >
+            Confirm Result
+          </button>
+          {team1Score && team2Score && !hasValidScores && (
+            <p className="warning-copy">Tournament matches need a clear winner.</p>
+          )}
+        </div>
+        <p className="eyebrow">Quick Result</p>
+        <button
+          className="winner-team tournament-winner-button"
+          type="button"
+          disabled={!match.team1Id}
+          onClick={() => match.team1Id && onWinner(match.team1Id)}
+        >
+          <Trophy size={18} aria-hidden="true" />
+          {teamLabel(team1)}
+        </button>
+        <button
+          className="winner-team tournament-winner-button"
+          type="button"
+          disabled={!match.team2Id}
+          onClick={() => match.team2Id && onWinner(match.team2Id)}
+        >
+          <Trophy size={18} aria-hidden="true" />
+          {teamLabel(team2)}
+        </button>
+        <button className="secondary full" type="button" onClick={onClose}>
+          Cancel
+        </button>
+      </div>
+    </Modal>
+  );
+}
 interface FinishMatchModalProps {
   match: Match;
   playerById: Record<string, Player>;
@@ -2669,6 +4236,68 @@ function ReplacePlayerModal({
           disabled={!incoming}
           onClick={() => onReplace(match.id, outgoing, incoming)}
         >
+          Replace
+        </button>
+      </div>
+    </Modal>
+  );
+}
+
+interface ReplaceUpNextPlayerModalProps {
+  selectedPlayers: SelectedPlayer[];
+  playerById: Record<string, Player>;
+  waitingPlayers: SessionPlayer[];
+  onClose: () => void;
+  onReplace: (outgoingPlayerId: string, incomingPlayerId: string) => void;
+}
+
+function ReplaceUpNextPlayerModal({
+  selectedPlayers,
+  playerById,
+  waitingPlayers,
+  onClose,
+  onReplace
+}: ReplaceUpNextPlayerModalProps) {
+  const selectedIds = selectedPlayers.map(
+    (selected) => selected.sessionPlayer.playerId
+  );
+  const incomingPlayers = waitingPlayers.filter(
+    (sessionPlayer) => !selectedIds.includes(sessionPlayer.playerId)
+  );
+  const [outgoing, setOutgoing] = useState(selectedIds[0] ?? "");
+  const [incoming, setIncoming] = useState(incomingPlayers[0]?.playerId ?? "");
+
+  return (
+    <Modal title="Replace Up Next" onClose={onClose}>
+      <div className="sheet-form">
+        <label>
+          Up next
+          <select value={outgoing} onChange={(event) => setOutgoing(event.target.value)}>
+            {selectedIds.map((playerId) => (
+              <option value={playerId} key={playerId}>
+                {displayName(playerById[playerId])}
+              </option>
+            ))}
+          </select>
+        </label>
+        <label>
+          From waiting
+          <select value={incoming} onChange={(event) => setIncoming(event.target.value)}>
+            {incomingPlayers.length === 0 && <option value="">No waiting players</option>}
+            {incomingPlayers.map((sessionPlayer) => (
+              <option value={sessionPlayer.playerId} key={sessionPlayer.playerId}>
+                {displayName(playerById[sessionPlayer.playerId])}
+              </option>
+            ))}
+          </select>
+        </label>
+        <button
+          className="primary"
+          type="button"
+          disabled={!outgoing || !incoming}
+          onClick={() => onReplace(outgoing, incoming)}
+        >
+          <UserPlus size={18} aria-hidden="true" />
           Replace
         </button>
       </div>

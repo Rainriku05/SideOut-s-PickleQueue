@@ -6,9 +6,13 @@ export interface PlayerPriority {
   playerId: string;
   score: number;
   waitingMinutes: number;
+  restMinutes: number;
   gamesSatOut: number;
   gamesPlayed: number;
   consecutiveGames: number;
+  priorityGroup: "HIGH" | "NORMAL";
+  isFirstGamePriority: boolean;
+  isStarvationPriority: boolean;
   explanation: string[];
 }
 
@@ -27,11 +31,17 @@ export function calculatePlayerPriority(
   const restMinutes = minutesBetween(sessionPlayer.lastPlayedAt, nowIso);
   const restBonus =
     Math.min(restMinutes, config.minimumRestMinutes) * config.restBonusWeight;
+  const isFirstGamePriority = sessionPlayer.gamesPlayed === 0;
+  const isStarvationPriority =
+    sessionPlayer.gamesSatOut >= config.starvationGamesSatOutThreshold ||
+    waitingMinutes >= config.longWaitPriorityMinutes;
+  const firstGameBonus = isFirstGamePriority ? config.firstGameBonus : 0;
 
   const score =
     waitingMinutes * config.waitTimeWeight +
     sessionPlayer.gamesSatOut * config.gamesSatOutWeight +
     gamesPlayedDeficit * config.gamesPlayedBalanceWeight +
+    firstGameBonus +
     restBonus -
     sessionPlayer.consecutiveGames * config.consecutiveGamePenalty;
 
@@ -45,6 +55,18 @@ export function calculatePlayerPriority(
     explanation.push("Recently played, so rest is preferred when possible");
   }
 
+  if (isFirstGamePriority) {
+    explanation.push("First game priority");
+  }
+
+  if (sessionPlayer.gamesSatOut >= config.starvationGamesSatOutThreshold) {
+    explanation.push("Sat out multiple rotations");
+  }
+
+  if (waitingMinutes >= config.longWaitPriorityMinutes) {
+    explanation.push("Long wait safeguard");
+  }
+
   if (gamesPlayedDeficit > 0) {
     explanation.push(`${gamesPlayedDeficit} fewer game${gamesPlayedDeficit === 1 ? "" : "s"} than the busiest player`);
   }
@@ -53,9 +75,14 @@ export function calculatePlayerPriority(
     playerId: sessionPlayer.playerId,
     score,
     waitingMinutes,
+    restMinutes,
     gamesSatOut: sessionPlayer.gamesSatOut,
     gamesPlayed: sessionPlayer.gamesPlayed,
     consecutiveGames: sessionPlayer.consecutiveGames,
+    priorityGroup:
+      isFirstGamePriority || isStarvationPriority ? "HIGH" : "NORMAL",
+    isFirstGamePriority,
+    isStarvationPriority,
     explanation
   };
 }

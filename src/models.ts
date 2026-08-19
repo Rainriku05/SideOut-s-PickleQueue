@@ -77,6 +77,89 @@ export interface Match {
   manuallyEdited?: boolean;
 }
 
+export type TournamentStatus = "SETUP" | "ACTIVE" | "COMPLETED";
+export type TournamentBracket = "A" | "B";
+export type TournamentStage = "ROUND_ROBIN" | "SEMIFINAL" | "CHAMPIONSHIP";
+export type TournamentMatchStatus = "PENDING" | "READY" | "PLAYING" | "COMPLETED";
+export type TournamentMatchCode =
+  | "A-RR1"
+  | "A-RR2"
+  | "A-RR3"
+  | "A-RR4"
+  | "A-RR5"
+  | "A-RR6"
+  | "B-RR1"
+  | "B-RR2"
+  | "B-RR3"
+  | "B-RR4"
+  | "B-RR5"
+  | "B-RR6"
+  | "SF1"
+  | "SF2"
+  | "CHAMPIONSHIP";
+
+export interface TournamentParticipant {
+  playerId?: string;
+  name: string;
+}
+
+export interface TournamentTeam {
+  id: string;
+  bracket: TournamentBracket;
+  player1: TournamentParticipant;
+  player2: TournamentParticipant;
+}
+
+export interface TournamentMatch {
+  id: string;
+  code: TournamentMatchCode;
+  label: string;
+  stage: TournamentStage;
+  bracket?: TournamentBracket;
+  order: number;
+  team1Id?: string;
+  team2Id?: string;
+  team1Score?: number;
+  team2Score?: number;
+  winnerTeamId?: string;
+  status: TournamentMatchStatus;
+  scheduledOrder?: number;
+  startedAt?: string;
+  completedAt?: string;
+  score?: string;
+  nextMatchCode?: TournamentMatchCode;
+  nextMatchSlot?: "team1Id" | "team2Id";
+}
+
+export interface TournamentTeamStanding {
+  teamId: string;
+  gamesPlayed: number;
+  wins: number;
+  losses: number;
+  pointsFor: number;
+  pointsAgainst: number;
+  pointDifferential: number;
+  rank?: number;
+  qualified?: boolean;
+  tieBreakNote?: string;
+  drawGroupKey?: string;
+}
+
+export interface Tournament {
+  id: string;
+  name: string;
+  status: TournamentStatus;
+  createdAt: string;
+  startedAt?: string;
+  completedAt?: string;
+  bracketA: TournamentTeam[];
+  bracketB: TournamentTeam[];
+  matches: TournamentMatch[];
+  championTeamId?: string;
+  countResultsInRankings: boolean;
+  tieBreakDraws?: Record<string, string[]>;
+}
+
 export interface Settings {
   theme: ThemePreference;
   minimumRankedGames: number;
@@ -94,6 +177,7 @@ export interface AppData {
   sessionPlayers: SessionPlayer[];
   courts: Court[];
   matches: Match[];
+  tournaments: Tournament[];
   settings: Settings;
   lastUndoSnapshot?: UndoSnapshot;
   updatedAt: string;

@@ -25,6 +25,7 @@ export function createEmptyAppData(): AppData {
     sessionPlayers: [],
     courts: [],
     matches: [],
+    tournaments: [],
     settings: { ...defaultSettings },
     updatedAt: nowIso()
   };
@@ -96,6 +97,7 @@ export function validateImportedData(value: unknown): value is AppData {
     Array.isArray(candidate.sessionPlayers) &&
     Array.isArray(candidate.courts) &&
     Array.isArray(candidate.matches) &&
+    (candidate.tournaments === undefined || Array.isArray(candidate.tournaments)) &&
     typeof candidate.settings === "object"
   );
 }

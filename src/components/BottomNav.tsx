@@ -3,15 +3,15 @@ import {
   CircleDot,
   ClipboardList,
   MoreHorizontal,
-  Users
+  Trophy
 } from "lucide-react";
 
-export type NavView = "courts" | "queue" | "players" | "rankings" | "more";
+export type NavView = "courts" | "queue" | "tournament" | "players" | "rankings" | "more";
 
 const items = [
   { id: "courts", label: "Courts", icon: CircleDot },
   { id: "queue", label: "Queue", icon: ClipboardList },
-  { id: "players", label: "Players", icon: Users },
+  { id: "tournament", label: "Tournament", icon: Trophy },
   { id: "rankings", label: "Rankings", icon: BarChart3 },
   { id: "more", label: "More", icon: MoreHorizontal }
 ] satisfies Array<{ id: NavView; label: string; icon: typeof CircleDot }>;

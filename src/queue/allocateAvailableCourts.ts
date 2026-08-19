@@ -1,6 +1,10 @@
 import type { QueueAlgorithmConfig } from "../config/queueAlgorithmConfig";
 import type { Court, QueueMode, SessionPlayer } from "../models";
-import { selectNextPlayers, type SelectedPlayer } from "./selectNextPlayers";
+import {
+  rankWaitingPlayers,
+  selectNextPlayers,
+  type SelectedPlayer
+} from "./selectNextPlayers";
 
 export interface CourtAllocation {
   court: Court;
@@ -12,7 +16,8 @@ export function allocateAvailableCourts(
   sessionPlayers: SessionPlayer[],
   nowIso: string,
   mode: QueueMode,
-  config: QueueAlgorithmConfig
+  config: QueueAlgorithmConfig,
+  preferredFirstPlayerIds?: [string, string, string, string]
 ): CourtAllocation[] {
   const availableCourts = courts
     .filter((court) => !court.activeMatchId)
@@ -28,13 +33,39 @@ export function allocateAvailableCourts(
   if (courtsToFill === 0) return [];
 
   const totalPlayersNeeded = courtsToFill * 4;
-  const selected = selectNextPlayers(
+  let selected = selectNextPlayers(
     sessionPlayers,
     nowIso,
     mode,
     config,
     totalPlayersNeeded
   );
+
+  if (preferredFirstPlayerIds) {
+    const selectedWaiting = rankWaitingPlayers(
+      sessionPlayers,
+      nowIso,
+      mode,
+      config,
+      4
+    );
+    const selectedByPlayerId = new Map(
+      selectedWaiting.map((player) => [player.sessionPlayer.playerId, player])
+    );
+    const preferred = preferredFirstPlayerIds
+      .map((playerId) => selectedByPlayerId.get(playerId))
+      .filter((player): player is SelectedPlayer => Boolean(player));
+
+    if (preferred.length === 4) {
+      const preferredIds = new Set(preferredFirstPlayerIds);
+      selected = [
+        ...preferred,
+        ...selectedWaiting
+          .filter((player) => !preferredIds.has(player.sessionPlayer.playerId))
+          .slice(0, totalPlayersNeeded - preferred.length)
+      ];
+    }
+  }
 
   const allocations: CourtAllocation[] = [];
   for (let index = 0; index < courtsToFill; index += 1) {

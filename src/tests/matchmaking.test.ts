@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { defaultQueueConfig } from "../config/queueAlgorithmConfig";
 import { calculateCombinationPenalty } from "../matchmaking/calculateCombinationPenalty";
+import { generateTeamCombinations } from "../matchmaking/generateTeamCombinations";
 import { selectBestTeams } from "../matchmaking/selectBestTeams";
 import { completedMatch } from "./testFactories";
 
@@ -41,5 +42,19 @@ describe("matchmaking", () => {
     );
 
     expect(balancedPenalty).toBeLessThan(unevenPenalty);
+  });
+
+  it("keeps Shuffle Teams limited to the selected four players", () => {
+    const selectedFour: [string, string, string, string] = ["a", "b", "c", "d"];
+    const selectedKey = [...selectedFour].sort().join("|");
+
+    expect(
+      generateTeamCombinations(selectedFour).every((combination) => {
+        const teamPlayers = [...combination.teamA, ...combination.teamB]
+          .sort()
+          .join("|");
+        return teamPlayers === selectedKey;
+      })
+    ).toBe(true);
   });
 });
